@@ -8,16 +8,19 @@ import requests
 import pandas as pd
 from bs4 import BeautifulSoup
 
+
 @dataclass
 class Cell:
-    value:str
+    value: str
     is_red: bool = False
     is_green: bool = False
 
+
 @dataclass
 class Row:
-    cells:List[Cell]
+    cells: List[Cell]
     is_bold: bool = False
+
 
 @dataclass
 class StatementConfig:
@@ -48,6 +51,40 @@ USER_AGENT = (
 )
 
 
+# def extract_visible_text(cell) -> str:
+#     span = cell.find("span", class_="hidden sm:inline")
+#     if span:
+#         return span.get_text(strip=True)
+#
+#     # Fallback: remove mobile-only spans
+#     for mobile in cell.find_all("span", class_="inline sm:inline"):
+#         mobile.decompose()
+#
+#     return cell.get_text(strip=True)
+
+def extract_visible_text(cell) -> str:
+    # 1. Try to find the desktop-specific span first
+    desktop_span = cell.find("span", class_="hidden sm:inline")
+    if desktop_span:
+        return desktop_span.get_text(strip=True)
+
+    # 2. Check for the "Fiscal Quarter" structure where text is often inside a div
+    # or just a direct child of the cell
+    inner_div = cell.find("div")
+    if inner_div:
+        return inner_div.get_text(strip=True)
+
+    # 3. Fallback: Get text but ignore the mobile-only spans
+    # We create a copy to avoid destroying the original soup tree during extraction
+    import copy
+    cell_copy = copy.copy(cell)
+    for mobile_span in cell_copy.find_all("span", class_="inline"):
+        if "sm:hidden" in mobile_span.get("class", []) or "sm:inline" not in mobile_span.get("class", []):
+            mobile_span.decompose()
+
+    return cell_copy.get_text(strip=True)
+
+
 def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
     soup = BeautifulSoup(html, "lxml")
 
@@ -67,32 +104,38 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
     thead_rows = thead.find_all("tr")
 
     header_cells = thead_rows[-1].find_all(["th", "td"])
-    header = [c.get_text(strip=True) for c in header_cells]
+    header = [extract_visible_text(c) for c in header_cells]
 
     structured_rows: List[Row] = []
+
+    # --- EXTRA HEADER ROWS (e.g. Fiscal Quarter) ---
+    # for tr in thead_rows[:-1]:
+    #     cells = tr.find_all(["th", "td"])
+    #     row_cells = []
+    #
+    #     # Force label explicitly (this is safest)
+    #     row_cells.append(Cell(value="Fiscal Quarter"))
+    #
+    #     for cell in cells:
+    #         text = extract_visible_text(cell)
+    #         row_cells.append(Cell(value=text))
 
     # --- EXTRA HEADER ROWS (e.g. Fiscal Quarter) ---
     for tr in thead_rows[:-1]:
         cells = tr.find_all(["th", "td"])
         row_cells = []
 
-        for cell in cells:
-            texts = list(cell.stripped_strings)
-            # text = texts[-1] if texts else ""
-            span = cell.find("span")
-
-            if span:
-                # text = span.get_text(strip=True)
-                text = "XXX"
-            else:
-                # text = cell.get_text(strip=True)
-                text = "YYY"
-
+        for i, cell in enumerate(cells):
+            text = extract_visible_text(cell)
+            # If it's the first column and empty, or we want to ensure the label
+            if i == 0 and (not text or text == ""):
+                text = "Fiscal Quarter"
             row_cells.append(Cell(value=text))
-
         # pad to match header length
         while len(row_cells) < len(header):
             row_cells.append(Cell(value=""))
+
+        row_cells = row_cells[:len(header)]
 
         structured_rows.append(Row(cells=row_cells))
 
@@ -110,11 +153,9 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
             # text = texts[-1] if texts else ""
             span = cell.find("span")
             if span:
-                text2 = span.get_text(strip=True)
-                text  ="rowan" + text2
+                text = span.get_text(strip=True)
             else:
-                text2 = cell.get_text(strip=True)
-                text = "blah" + text2
+                text = cell.get_text(strip=True)
 
             # --- STYLE DETECTION ---
             classes = cell.get("class", [])
@@ -209,39 +250,21 @@ def build_stockanalysis_url(
 
 # ... STATEMENTS and other functions above ...
 def clean_income_df(df_raw: pd.DataFrame) -> pd.DataFrame:
-    """
-    Clean the income statement DataFrame:
-    - First column → index (line item names)
-    - Convert most rows to numeric
-    - Preserve 'Period Ending' and growth/change/margin rows as text (with % signs).
-    """
-    # Make the first column the index (line item names)
     first_col = df_raw.columns[0]
-    df = df_raw.set_index(first_col)
+    df = df_raw.set_index(first_col).astype(object)
 
-    # Allow mixed types (numbers + strings) in columns
-    df = df.astype(object)
-
-    # Build masks for which rows we want to treat specially
     idx = df.index.to_series()
 
-    # Rows that represent growth / change / margin (keep % strings)
-    percent_mask = idx.str.contains(
-        "growth|change|margin",
-        case=False,
-        na=False,
-    )
-
-    # Row that holds the date strings (keep as text)
+    percent_mask = idx.str.contains("growth|change|margin", case=False, na=False)
     date_mask = idx.eq("Period Ending")
+    fiscal_quarter_mask = idx.str.contains("Fiscal Quarter", case=False, na=False)
 
-    # Everything else can be treated as numeric
-    numeric_mask = ~(percent_mask | date_mask)
+    text_mask = percent_mask | date_mask | fiscal_quarter_mask
+    numeric_mask = ~text_mask
 
     for col in df.columns:
         s = df[col].astype(str)
 
-        # ---- Numeric rows: convert to numbers ----
         s_num = (
             s[numeric_mask]
             .str.replace(",", "", regex=False)
@@ -254,41 +277,42 @@ def clean_income_df(df_raw: pd.DataFrame) -> pd.DataFrame:
             s[percent_mask]
             .str.replace(",", "", regex=False)
             .str.replace("%", "", regex=False)
-            .replace({"-": None, "-": None})
+            .replace({"-": None})
         )
-
         pct_values = pd.to_numeric(s_pct, errors="coerce") / 100
 
         new_col = pd.Series(index=df.index, dtype=object)
         new_col[numeric_mask] = numeric_values
         new_col[percent_mask] = pct_values
-        new_col[date_mask] = s[date_mask]
-        # special_mask = percent_mask | date_mask
-        # new_col[special_mask] = s_all[special_mask]
+        new_col[text_mask] = s[text_mask]        # keep all text rows as-is
 
         df[col] = new_col
 
     return df
 
-def clean_generic_df(df_raw: pd.DataFrame) -> pd.DataFrame:
-    """
-    Generic cleaner for balance sheet, cash flow, ratios:
-    - First column → index
-    - Try to convert everything to numeric (non-numeric becomes NaN).
-    """
-    first_col = df_raw.columns[0]
-    df = df_raw.set_index(first_col)
 
-    df = df.astype(object)
+def clean_generic_df(df_raw: pd.DataFrame) -> pd.DataFrame:
+    first_col = df_raw.columns[0]
+    df = df_raw.set_index(first_col).astype(object)
+
+    idx = df.index.to_series()
+    fiscal_quarter_mask = idx.str.contains("Fiscal Quarter", case=False, na=False)
 
     for col in df.columns:
         s = df[col].astype(str)
-        s = (
+        s_clean = (
             s.str.replace(",", "", regex=False)
              .str.replace("%", "", regex=False)
              .replace({"—": None, "-": None})
         )
-        df[col] = pd.to_numeric(s, errors="coerce")
+
+        numeric_values = pd.to_numeric(s_clean, errors="coerce")
+
+        new_col = pd.Series(index=df.index, dtype=object)
+        new_col[~fiscal_quarter_mask] = numeric_values[~fiscal_quarter_mask]
+        new_col[fiscal_quarter_mask] = s[fiscal_quarter_mask]   # keep quarters as text
+
+        df[col] = new_col
 
     return df
 
@@ -302,29 +326,16 @@ def scrape_symbol_to_excel(
     """
     Scrape multiple financial statements for a ticker and write them
     into a single Excel file (one sheet per statement).
-
-    Returns the Path to the saved Excel file.
     """
     symbol = symbol.upper()
-
-    # if output_path is None:
-    #     output_path = Path(f"../output/{symbol}/{symbol}_Financials_{period}.xlsx")
-    # else:
-    #     output_path = Path(output_path)
-    #
-    # output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Set the path
     default_path = f"output/{symbol}/{symbol}_Financials_{period}.xlsx"
     output_path = Path(output_path or default_path)
-
-    # Ensure the directory exists
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-
-    # --- 1) Validate statement keys *before* touching ExcelWriter ---
+    # --- 1) Validate statement keys ---
     statements = list(statements)
-
     invalid = [k for k in statements if k not in STATEMENTS]
     if invalid:
         raise ValueError(
@@ -332,12 +343,8 @@ def scrape_symbol_to_excel(
             f"Valid keys are: {list(STATEMENTS.keys())}"
         )
 
-    # sheets_written = 0
-    # errors: dict[str, str] = {}
-
-    # Alternating row background colours
-    ROW_COLOUR_ODD  = "#FFFFFF"  # white
-    ROW_COLOUR_EVEN = "#F0F4FA"  # light blue-grey
+    ROW_COLOUR_ODD  = "#FFFFFF"
+    ROW_COLOUR_EVEN = "#F0F4FA"
 
     with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
         workbook = writer.book
@@ -345,31 +352,25 @@ def scrape_symbol_to_excel(
         green_text = workbook.add_format({"font_color": "green"})
         red_text   = workbook.add_format({"font_color": "red"})
 
-        # Percent formats — odd/even variants for alternating rows
         percent_fmt_odd  = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_ODD})
         percent_fmt_even = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_EVEN})
 
-        # Number formats — odd/even variants
         number_fmt_odd  = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_ODD})
         number_fmt_even = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_EVEN})
 
-        # Label (first column) formats — odd/even variants
         label_fmt_odd  = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_ODD})
         label_fmt_even = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_EVEN})
 
-        # Date row (row 2 / index 0 of data): bold, slightly larger, tinted background
-        DATE_ROW_COLOUR = "#C9D9F0"  # slightly darker blue
+        DATE_ROW_COLOUR = "#C9D9F0"
         date_row_fmt = workbook.add_format({
-            "bold": True,
-            "font_size": 11,
-            "align": "center",
-            "bg_color": DATE_ROW_COLOUR,
+            "bold": True, "font_size": 11, "align": "center", "bg_color": DATE_ROW_COLOUR,
         })
 
         for key in statements:
             cfg = STATEMENTS[key]
             url = build_stockanalysis_url(symbol, key, period=period)
             print(f"Scraping {key} from: {url}")
+
             df_raw, structured_rows, company_name = scrape_statement_from_url(url)
 
             if key == "income":
@@ -377,29 +378,19 @@ def scrape_symbol_to_excel(
             else:
                 df_clean = clean_generic_df(df_raw)
 
-            # Write everything manually so alternating colours apply to every cell.
-            # We still use to_excel to register the sheet, then overwrite all cells.
-            # df_clean.to_excel(writer, sheet_name=cfg.sheet_name, startrow=1)
-
             worksheet = workbook.add_worksheet(cfg.sheet_name)
             writer.sheets[cfg.sheet_name] = worksheet
-
-            worksheet = writer.sheets[cfg.sheet_name]
-
 
             # --- Title row ---
             period_label = period.capitalize()
             title_text = f"{company_name} ({symbol}) - {period_label} {cfg.sheet_name}"
             title_fmt = workbook.add_format({
-                "bold": True,
-                "font_size": 13,
-                "align": "left",
-                "valign": "vcenter",
+                "bold": True, "font_size": 13, "align": "left", "valign": "vcenter",
             })
             worksheet.merge_range(0, 0, 0, df_clean.shape[1], title_text, title_fmt)
             worksheet.set_row(0, 22)
 
-            # Freeze top 2 rows (title + column header) and first column
+            # Freeze top 2 rows and first column
             worksheet.freeze_panes(2, 1)
 
             # --- Auto column widths ---
@@ -409,23 +400,28 @@ def scrape_symbol_to_excel(
             for col_idx, col_name in enumerate(df_clean.columns, start=1):
                 max_len = max(
                     len(str(col_name)),
-                    # df_clean.iloc[:, col_idx - 1].astype(str).map(len).max()
                     df_clean.iloc[:, col_idx - 1].apply(lambda x: len(str(x)) if pd.notnull(x) else 0).max()
                 )
                 worksheet.set_column(col_idx, col_idx, min(max(max_len + 2, 10), 30))
 
             # --- Identify special rows ---
-            percent_mask = df_clean.index.to_series().str.contains(
-                "growth|change|margin", case=False, na=False
-            )
-            # The date row is whichever row has the label "Period Ending" (or the
-            # first row if the statement doesn't have one, e.g. generic statements)
-            date_label_matches = df_clean.index.to_series().str.contains(
-                "Period Ending", case=False, na=False
-            )
-            date_row_df_idx = date_label_matches.idxmax() if date_label_matches.any() else None
+            idx_series = df_clean.index.to_series()
 
-            # --- Write column header row (excel row 1) with header format ---
+            percent_mask = idx_series.str.contains("growth|change|margin", case=False, na=False)
+            date_mask = idx_series.str.contains("Period Ending", case=False, na=False)
+            fiscal_quarter_mask = idx_series.str.contains("Fiscal Quarter", case=False, na=False)
+
+            date_row_df_idx = date_mask.idxmax() if date_mask.any() else None
+            fiscal_quarter_row_df_idx = fiscal_quarter_mask.idxmax() if fiscal_quarter_mask.any() else None
+
+            # Fiscal Quarter formatting
+            quarter_fmt = workbook.add_format({
+                "bold": True,
+                "align": "center",
+                "bg_color": "#E6ECF7",   # light blue tint
+            })
+
+            # --- Write column header row ---
             header_fmt = workbook.add_format({"bold": True, "align": "center", "bg_color": "#D9E1F2"})
             worksheet.write(1, 0, df_clean.index.name or "", header_fmt)
             for col_idx, col_name in enumerate(df_clean.columns, start=1):
@@ -433,16 +429,20 @@ def scrape_symbol_to_excel(
 
             # --- Write all data rows ---
             for row_idx, row_label in enumerate(df_clean.index):
-                excel_row = row_idx + 2  # +1 title, +1 header
+                excel_row = row_idx + 2
 
-                is_date_row   = (row_label == date_row_df_idx)
+                is_date_row = (row_label == date_row_df_idx)
+                is_fiscal_quarter_row = (row_label == fiscal_quarter_row_df_idx)
                 is_percent_row = percent_mask.iloc[row_idx]
-                is_even        = row_idx % 2 == 0
-                row_bg         = ROW_COLOUR_EVEN if is_even else ROW_COLOUR_ODD
+                is_even = row_idx % 2 == 0
 
+                # Choose formats
                 if is_date_row:
                     lbl_fmt = date_row_fmt
                     val_fmt = date_row_fmt
+                elif is_fiscal_quarter_row:
+                    lbl_fmt = quarter_fmt
+                    val_fmt = quarter_fmt
                 elif is_percent_row:
                     lbl_fmt = label_fmt_even if is_even else label_fmt_odd
                     val_fmt = percent_fmt_even if is_even else percent_fmt_odd
@@ -457,47 +457,18 @@ def scrape_symbol_to_excel(
                 for col_idx in range(1, df_clean.shape[1] + 1):
                     val = df_clean.iloc[row_idx, col_idx - 1]
 
-                    if is_date_row:
-                        worksheet.write(excel_row, col_idx, str(val) if pd.notna(val) else "", val_fmt)
-                    elif pd.notna(val):
-                        worksheet.write_number(excel_row, col_idx, float(val), val_fmt)
-                    else:
+                    if pd.isna(val):
                         worksheet.write_blank(excel_row, col_idx, None, val_fmt)
+                        continue
 
-                # Conditional green/red formatting for percent rows
-                if is_percent_row:
-                    green_pct = workbook.add_format({"font_color": "green", "num_format": "0.00%", "bg_color": row_bg})
-                    red_pct   = workbook.add_format({"font_color": "red",   "num_format": "0.00%", "bg_color": row_bg})
-                    last_col  = df_clean.shape[1]
-
-                    # worksheet.conditional_format(
-                    #     excel_row, 1, excel_row, last_col,
-                    #     {"type": "cell", "criteria": ">", "value": 0, "format": green_pct}
-                    # )
-                    # worksheet.conditional_format(
-                    #     excel_row, 1, excel_row, last_col,
-                    #     {"type": "cell", "criteria": "<", "value": 0, "format": red_pct}
-                    # )
-                    # worksheet.conditional_format(
-                    #     excel_row, 1, excel_row, last_col,
-                    #     {"type": "icon_set", "icon_style": "3_arrows"}
-                    # )
+                    # Fiscal Quarter, Period Ending, and any other text rows → write as string
+                    if is_date_row or is_fiscal_quarter_row or isinstance(val, str):
+                        worksheet.write(excel_row, col_idx, str(val), val_fmt)
+                    else:
+                        # Numeric
+                        try:
+                            worksheet.write_number(excel_row, col_idx, float(val), val_fmt)
+                        except (ValueError, TypeError):
+                            worksheet.write(excel_row, col_idx, str(val), val_fmt)
 
     return output_path
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
