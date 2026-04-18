@@ -138,7 +138,6 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
         row_cells = row_cells[:len(header)]
 
         structured_rows.append(Row(cells=row_cells))
-
     # --- BODY ROWS ---
     for tr in tbody.find_all("tr"):
         cells = tr.find_all(["th", "td"])
@@ -146,30 +145,28 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
             continue
 
         row_cells: List[Cell] = []
-        is_bold = False
+        is_bold = False   # for the whole row (mainly first column)
 
         for i, cell in enumerate(cells):
-            texts = list(cell.stripped_strings)
-            # text = texts[-1] if texts else ""
-            span = cell.find("span")
-            if span:
-                text = span.get_text(strip=True)
-            else:
-                text = cell.get_text(strip=True)
+            text = extract_visible_text(cell)
 
-            # --- STYLE DETECTION ---
-            classes = cell.get("class", [])
+            # Style detection
+            classes = cell.get("class", []) or []
             span = cell.find("span")
             if span:
-                classes += span.get("class", [])
+                classes += span.get("class", []) or []
 
             is_red = "text-red-default" in classes
             is_green = "text-green-default" in classes
 
-            # --- BOLD ROW DETECTION (first column only) ---
-            if i == 0:
-                if any(c in classes for c in ["font-semibold", "font-bold"]):
-                    is_bold = True
+            # Bold detection
+            cell_is_bold = False
+            if any(c in classes for c in ["font-semibold", "font-bold", "bolded", "extraboldborder"]):
+                cell_is_bold = True
+
+            # Whole row is bold if first column is bold
+            if i == 0 and cell_is_bold:
+                is_bold = True
 
             row_cells.append(Cell(
                 value=text,
@@ -316,164 +313,6 @@ def clean_generic_df(df_raw: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-
-def scrape_symbol_to_excel2(
-    symbol: str,
-    statements: Iterable[str] = ("income", "balance-sheet", "cash-flow"),
-    period: str = "quarterly",
-    output_path: str | Path | None = None,
-) -> Path:
-    """
-    Scrape multiple financial statements for a ticker and write them
-    into a single Excel file (one sheet per statement).
-    """
-    symbol = symbol.upper()
-
-    # Set the path
-    default_path = f"output/{symbol}/{symbol}_Financials_{period}.xlsx"
-    output_path = Path(output_path or default_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # --- 1) Validate statement keys ---
-    statements = list(statements)
-    invalid = [k for k in statements if k not in STATEMENTS]
-    if invalid:
-        raise ValueError(
-            f"Unknown statement keys: {invalid}. "
-            f"Valid keys are: {list(STATEMENTS.keys())}"
-        )
-
-    ROW_COLOUR_ODD  = "#FFFFFF"
-    ROW_COLOUR_EVEN = "#F0F4FA"
-
-    with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
-        workbook = writer.book
-
-        green_text = workbook.add_format({"font_color": "green"})
-        red_text   = workbook.add_format({"font_color": "red"})
-
-        percent_fmt_odd  = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_ODD})
-        percent_fmt_even = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_EVEN})
-
-        number_fmt_odd  = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_ODD})
-        number_fmt_even = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_EVEN})
-
-        label_fmt_odd  = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_ODD})
-        label_fmt_even = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_EVEN})
-
-        DATE_ROW_COLOUR = "#C9D9F0"
-        date_row_fmt = workbook.add_format({
-            "bold": True, "font_size": 11, "align": "center", "bg_color": DATE_ROW_COLOUR,
-        })
-
-        for key in statements:
-            cfg = STATEMENTS[key]
-            url = build_stockanalysis_url(symbol, key, period=period)
-            print(f"Scraping {key} from: {url}")
-
-            df_raw, structured_rows, company_name = scrape_statement_from_url(url)
-
-            if key == "income":
-                df_clean = clean_income_df(df_raw)
-            else:
-                df_clean = clean_generic_df(df_raw)
-
-            worksheet = workbook.add_worksheet(cfg.sheet_name)
-            writer.sheets[cfg.sheet_name] = worksheet
-
-            # --- Title row ---
-            period_label = period.capitalize()
-            title_text = f"{company_name} ({symbol}) - {period_label} {cfg.sheet_name}"
-            title_fmt = workbook.add_format({
-                "bold": True, "font_size": 13, "align": "left", "valign": "vcenter",
-            })
-            worksheet.merge_range(0, 0, 0, df_clean.shape[1], title_text, title_fmt)
-            worksheet.set_row(0, 22)
-
-            # Freeze top 2 rows and first column
-            worksheet.freeze_panes(2, 1)
-
-            # --- Auto column widths ---
-            first_col_width = max(len(str(v)) for v in df_clean.index)
-            worksheet.set_column(0, 0, max(first_col_width, 20) + 2)
-
-            for col_idx, col_name in enumerate(df_clean.columns, start=1):
-                max_len = max(
-                    len(str(col_name)),
-                    df_clean.iloc[:, col_idx - 1].apply(lambda x: len(str(x)) if pd.notnull(x) else 0).max()
-                )
-                worksheet.set_column(col_idx, col_idx, min(max(max_len + 2, 10), 30))
-
-            # --- Identify special rows ---
-            idx_series = df_clean.index.to_series()
-
-            percent_mask = idx_series.str.contains("growth|change|margin", case=False, na=False)
-            date_mask = idx_series.str.contains("Period Ending", case=False, na=False)
-            fiscal_quarter_mask = idx_series.str.contains("Fiscal Quarter", case=False, na=False)
-
-            date_row_df_idx = date_mask.idxmax() if date_mask.any() else None
-            fiscal_quarter_row_df_idx = fiscal_quarter_mask.idxmax() if fiscal_quarter_mask.any() else None
-
-            # Fiscal Quarter formatting
-            quarter_fmt = workbook.add_format({
-                "bold": True,
-                "align": "center",
-                "bg_color": "#E6ECF7",   # light blue tint
-            })
-
-            # --- Write column header row ---
-            header_fmt = workbook.add_format({"bold": True, "align": "center", "bg_color": "#D9E1F2"})
-            worksheet.write(1, 0, df_clean.index.name or "", header_fmt)
-            for col_idx, col_name in enumerate(df_clean.columns, start=1):
-                worksheet.write(1, col_idx, col_name, header_fmt)
-
-            # --- Write all data rows ---
-            for row_idx, row_label in enumerate(df_clean.index):
-                excel_row = row_idx + 2
-
-                is_date_row = (row_label == date_row_df_idx)
-                is_fiscal_quarter_row = (row_label == fiscal_quarter_row_df_idx)
-                is_percent_row = percent_mask.iloc[row_idx]
-                is_even = row_idx % 2 == 0
-
-                # Choose formats
-                if is_date_row:
-                    lbl_fmt = date_row_fmt
-                    val_fmt = date_row_fmt
-                elif is_fiscal_quarter_row:
-                    lbl_fmt = quarter_fmt
-                    val_fmt = quarter_fmt
-                elif is_percent_row:
-                    lbl_fmt = label_fmt_even if is_even else label_fmt_odd
-                    val_fmt = percent_fmt_even if is_even else percent_fmt_odd
-                else:
-                    lbl_fmt = label_fmt_even if is_even else label_fmt_odd
-                    val_fmt = number_fmt_even if is_even else number_fmt_odd
-
-                # Write row label
-                worksheet.write(excel_row, 0, str(row_label), lbl_fmt)
-
-                # Write data cells
-                for col_idx in range(1, df_clean.shape[1] + 1):
-                    val = df_clean.iloc[row_idx, col_idx - 1]
-
-                    if pd.isna(val):
-                        worksheet.write_blank(excel_row, col_idx, None, val_fmt)
-                        continue
-
-                    # Fiscal Quarter, Period Ending, and any other text rows → write as string
-                    if is_date_row or is_fiscal_quarter_row or isinstance(val, str):
-                        worksheet.write(excel_row, col_idx, str(val), val_fmt)
-                    else:
-                        # Numeric
-                        try:
-                            worksheet.write_number(excel_row, col_idx, float(val), val_fmt)
-                        except (ValueError, TypeError):
-                            worksheet.write(excel_row, col_idx, str(val), val_fmt)
-
-    return output_path
-
-
 def scrape_symbol_to_excel(
     symbol: str,
     statements: Iterable[str] = ("income", "balance-sheet", "cash-flow"),
@@ -497,11 +336,7 @@ def scrape_symbol_to_excel(
     with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
         workbook = writer.book
 
-        # Pre-create red and green formats (we'll combine them with background when needed)
-        red_font  = workbook.add_format({"font_color": "red"})
-        green_font = workbook.add_format({"font_color": "green"})
-
-        # Existing formats...
+        # Base formats
         percent_fmt_odd  = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_ODD})
         percent_fmt_even = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_EVEN})
         number_fmt_odd   = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_ODD})
@@ -517,12 +352,26 @@ def scrape_symbol_to_excel(
             "bold": True, "align": "center", "bg_color": "#E6ECF7"
         })
 
+        # Bold variants
+        bold_label_odd  = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_ODD, "bold": True})
+        bold_label_even = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_EVEN, "bold": True})
+
+        # Colored formats (for red/green)
+        red_number_odd   = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_ODD,  "font_color": "red"})
+        red_number_even  = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_EVEN, "font_color": "red"})
+        green_number_odd = workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_ODD,  "font_color": "green"})
+        green_number_even= workbook.add_format({"num_format": "#,##0.00", "align": "right", "bg_color": ROW_COLOUR_EVEN, "font_color": "green"})
+
+        red_percent_odd   = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_ODD,  "font_color": "red"})
+        red_percent_even  = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_EVEN, "font_color": "red"})
+        green_percent_odd = workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_ODD,  "font_color": "green"})
+        green_percent_even= workbook.add_format({"num_format": "0.00%", "align": "right", "bg_color": ROW_COLOUR_EVEN, "font_color": "green"})
+
         for key in statements:
             cfg = STATEMENTS[key]
             url = build_stockanalysis_url(symbol, key, period=period)
             print(f"Scraping {key} from: {url}")
 
-            # <<< IMPORTANT: We now receive structured_rows >>>
             df_raw, structured_rows, company_name = scrape_statement_from_url(url)
 
             if key == "income":
@@ -533,25 +382,27 @@ def scrape_symbol_to_excel(
             worksheet = workbook.add_worksheet(cfg.sheet_name)
             writer.sheets[cfg.sheet_name] = worksheet
 
-            # Title, freeze panes, column widths, header row — keep exactly as before
+            # Title
             period_label = period.capitalize()
             title_text = f"{company_name} ({symbol}) - {period_label} {cfg.sheet_name}"
             title_fmt = workbook.add_format({"bold": True, "font_size": 13, "align": "left", "valign": "vcenter"})
             worksheet.merge_range(0, 0, 0, df_clean.shape[1], title_text, title_fmt)
             worksheet.set_row(0, 22)
+
             worksheet.freeze_panes(2, 1)
 
-            # Auto column widths (keep your existing code)
+            # Column widths
             first_col_width = max(len(str(v)) for v in df_clean.index)
-            worksheet.set_column(0, 0, max(first_col_width, 20) + 2)
+            worksheet.set_column(0, 0, max(first_col_width, 25) + 2)
+
             for col_idx, col_name in enumerate(df_clean.columns, start=1):
                 max_len = max(
                     len(str(col_name)),
-                    df_clean.iloc[:, col_idx - 1].apply(lambda x: len(str(x)) if pd.notnull(x) else 0).max()
+                    df_clean.iloc[:, col_idx-1].apply(lambda x: len(str(x)) if pd.notnull(x) else 0).max()
                 )
                 worksheet.set_column(col_idx, col_idx, min(max(max_len + 2, 10), 30))
 
-            # Identify special rows (keep as before)
+            # Special row identification
             idx_series = df_clean.index.to_series()
             percent_mask = idx_series.str.contains("growth|change|margin", case=False, na=False)
             date_mask = idx_series.str.contains("Period Ending", case=False, na=False)
@@ -560,13 +411,13 @@ def scrape_symbol_to_excel(
             date_row_df_idx = date_mask.idxmax() if date_mask.any() else None
             fiscal_quarter_row_df_idx = fiscal_quarter_mask.idxmax() if fiscal_quarter_mask.any() else None
 
-            # --- Write column header row ---
+            # Header row
             header_fmt = workbook.add_format({"bold": True, "align": "center", "bg_color": "#D9E1F2"})
             worksheet.write(1, 0, df_clean.index.name or "", header_fmt)
             for col_idx, col_name in enumerate(df_clean.columns, start=1):
                 worksheet.write(1, col_idx, col_name, header_fmt)
 
-            # --- Write all data rows ---
+            # Write data rows
             for row_idx, row_label in enumerate(df_clean.index):
                 excel_row = row_idx + 2
 
@@ -574,14 +425,18 @@ def scrape_symbol_to_excel(
                 is_fiscal_quarter_row = (row_label == fiscal_quarter_row_df_idx)
                 is_percent_row = percent_mask.iloc[row_idx]
                 is_even = row_idx % 2 == 0
+                row_is_bold = row_idx < len(structured_rows) and structured_rows[row_idx].is_bold
 
-                # Base formats
+                # Choose base label and value formats
                 if is_date_row:
                     lbl_fmt = date_row_fmt
                     val_fmt = date_row_fmt
                 elif is_fiscal_quarter_row:
                     lbl_fmt = quarter_fmt
                     val_fmt = quarter_fmt
+                elif row_is_bold:
+                    lbl_fmt = bold_label_even if is_even else bold_label_odd
+                    val_fmt = bold_label_even if is_even else bold_label_odd   # or keep number style + bold if preferred
                 elif is_percent_row:
                     lbl_fmt = label_fmt_even if is_even else label_fmt_odd
                     val_fmt = percent_fmt_even if is_even else percent_fmt_odd
@@ -589,49 +444,38 @@ def scrape_symbol_to_excel(
                     lbl_fmt = label_fmt_even if is_even else label_fmt_odd
                     val_fmt = number_fmt_even if is_even else number_fmt_odd
 
-                # Write row label
+                # Write row label (first column)
                 worksheet.write(excel_row, 0, str(row_label), lbl_fmt)
 
-                # Write data cells with red/green support
+                # Write data cells
                 for col_idx in range(1, df_clean.shape[1] + 1):
                     val = df_clean.iloc[row_idx, col_idx - 1]
 
-                    if pd.isna(val):
-                        worksheet.write_blank(excel_row, col_idx, None, val_fmt)
-                        continue
-
-                    # get te original Cell object for the color info
+                    # Get color info
                     is_red = False
                     is_green = False
                     if row_idx < len(structured_rows) and col_idx < len(structured_rows[row_idx].cells):
                         cell_obj = structured_rows[row_idx].cells[col_idx]
-                        is_red = getattr(cell_obj, 'is_red', False)
-                        is_green = getattr(cell_obj, 'is_green', False)
+                        is_red = cell_obj.is_red
+                        is_green = cell_obj.is_green
 
-                    # choose final format
-                    if is_red or is_green:
-                        # Create a fresh format based on the bason one + color
-                        fmt_dict = {
-                            'align': 'right',
-                            'valign': 'vcenter',
-                            'bg_color': getattr(val_fmt, 'bg_color', None),
-                            # 'num_format': val_fmt.num_format if hasattr(val_fmt, 'num_format') else None,
-                        }
-
-                        if hasattr(val_fmt, 'num_format') and val_fmt.num_format:
-                            fmt_dict['num_format'] = val_fmt.num_format
-
-                        if is_red:
-                            fmt_dict['font_color'] = 'red'
-                        elif is_green:
-                            fmt_dict['font_color'] = 'green'
-
-                        final_fmt = workbook.add_format(fmt_dict)
+                    # Choose final format with color + bold if needed
+                    if is_red:
+                        final_fmt = red_percent_even if (is_percent_row and is_even) else red_number_even if is_even else red_percent_odd if is_percent_row else red_number_odd
+                    elif is_green:
+                        final_fmt = green_percent_even if (is_percent_row and is_even) else green_number_even if is_even else green_percent_odd if is_percent_row else green_number_odd
                     else:
                         final_fmt = val_fmt
 
-                    # Write the value
-                    if is_date_row or is_fiscal_quarter_row or isinstance(val, str):
+                    if pd.isna(val) or (isinstance(val, str) and val.strip() in ("", "—", "-")):
+                        # Empty cell → centered hyphen
+                        hyphen_fmt = workbook.add_format({
+                            "align": "center",
+                            "valign": "vcenter",
+                            "bg_color": getattr(final_fmt, 'bg_color', None)
+                        })
+                        worksheet.write(excel_row, col_idx, "—", hyphen_fmt)
+                    elif is_date_row or is_fiscal_quarter_row or isinstance(val, str):
                         worksheet.write(excel_row, col_idx, str(val), final_fmt)
                     else:
                         try:
