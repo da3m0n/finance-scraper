@@ -16,7 +16,7 @@ def main() -> None:
     parser.add_argument(
         "-p",
         "--period",
-        choices=["annual", "quarterly", "ttm"],
+        # choices=["annual", "quarterly", "ttm"],
         default="quarterly",
         help="Financial period type on StockAnalysis (default: quarterly)"
     )
@@ -26,8 +26,8 @@ def main() -> None:
         "--statements",
         nargs="+",
         choices=["income", "balance-sheet", "cash-flow", "ratios"],
-        default=["income", "balance-sheet", "cash-flow", "ratios"],
-        # default=["income"],
+        # default=["income", "balance-sheet", "cash-flow", "ratios"],
+        default=["ratios"],
         help="Which statements to scrape (default: income, balance-sheet)"
     )
 
