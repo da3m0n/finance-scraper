@@ -50,18 +50,6 @@ USER_AGENT = (
     "Chrome/120.0 Safari/537.36"
 )
 
-
-# def extract_visible_text(cell) -> str:
-#     span = cell.find("span", class_="hidden sm:inline")
-#     if span:
-#         return span.get_text(strip=True)
-#
-#     # Fallback: remove mobile-only spans
-#     for mobile in cell.find_all("span", class_="inline sm:inline"):
-#         mobile.decompose()
-#
-#     return cell.get_text(strip=True)
-
 def extract_visible_text(cell) -> str:
     # 1. Try to find the desktop-specific span first
     desktop_span = cell.find("span", class_="hidden sm:inline")
@@ -107,18 +95,6 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
     header = [extract_visible_text(c) for c in header_cells]
 
     structured_rows: List[Row] = []
-
-    # --- EXTRA HEADER ROWS (e.g. Fiscal Quarter) ---
-    # for tr in thead_rows[:-1]:
-    #     cells = tr.find_all(["th", "td"])
-    #     row_cells = []
-    #
-    #     # Force label explicitly (this is safest)
-    #     row_cells.append(Cell(value="Fiscal Quarter"))
-    #
-    #     for cell in cells:
-    #         text = extract_visible_text(cell)
-    #         row_cells.append(Cell(value=text))
 
     # --- EXTRA HEADER ROWS (e.g. Fiscal Quarter) ---
     for tr in thead_rows[:-1]:
@@ -288,6 +264,19 @@ def clean_income_df(df_raw: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
+def clean_financials_df(df_raw: pd.DataFrame, convert_percentages: bool = False) -> pd.DataFrame:
+    first_col = df_raw.columns[0]
+    df = df_raw.set_index(first_col).astype(object)
+    idx = df.index.to_series()
+
+    # Identify row types
+    pct_mask = idx.str.contains("growth|change|margin|%", case=False, na=False)
+    text_mask = idx.str.contains("Period Ending|Fiscal Quarter")
+    numeric_mask = ~(pct_mask | text_mask)
+
+    for col in df.columns:
+        pass
+
 
 def clean_generic_df(df_raw: pd.DataFrame) -> pd.DataFrame:
     first_col = df_raw.columns[0]
@@ -352,17 +341,6 @@ def scrape_symbol_to_excel(
         number_fmt_even = workbook.add_format({"num_format": "#,##0", "align": "right", "bg_color": ROW_COLOUR_EVEN})
         label_fmt_odd = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_ODD})
         label_fmt_even = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_EVEN})
-        # For decimals (if any line items have them, like EPS)
-        decimal_fmt_odd = workbook.add_format({
-            "num_format": "#,##0.00",
-            "align": "right",
-            "bg_color": ROW_COLOUR_ODD
-        })
-        decimal_fmt_even = workbook.add_format({
-            "num_format": "#,##0.00",
-            "align": "right",
-            "bg_color": ROW_COLOUR_EVEN
-        })
         date_row_fmt = workbook.add_format({
             "bold": True, "font_size": 11, "align": "center", "bg_color": "#C9D9F0"
         })
@@ -370,10 +348,6 @@ def scrape_symbol_to_excel(
         quarter_fmt = workbook.add_format({
             "bold": True, "align": "center", "bg_color": "#E6ECF7"
         })
-
-        # Bold variants
-        bold_label_odd = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_ODD, "bold": True})
-        bold_label_even = workbook.add_format({"align": "left", "bg_color": ROW_COLOUR_EVEN, "bold": True})
 
         # Colored formats (for red/green)
         red_number_odd   = workbook.add_format({"num_format": "#,##0", "align": "right", "bg_color": ROW_COLOUR_ODD,  "font_color": "red"})

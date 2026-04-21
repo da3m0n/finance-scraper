@@ -1,6 +1,8 @@
 import argparse
 
-from scraper import scrape_symbol_to_excel, STATEMENTS
+# from scraper import scrape_symbol_to_excel, STATEMENTS
+from scraper2 import scrape_symbol_to_excel, STATEMENTS
+
 
 
 def main() -> None:
@@ -27,7 +29,7 @@ def main() -> None:
         nargs="+",
         choices=["income", "balance-sheet", "cash-flow", "ratios"],
         # default=["income", "balance-sheet", "cash-flow", "ratios"],
-        default=["ratios"],
+        default=["income"],
         help="Which statements to scrape (default: income, balance-sheet)"
     )
 
