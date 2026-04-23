@@ -14,12 +14,12 @@ class Cell:
     value: str
     is_red: bool = False
     is_green: bool = False
+    is_bold: bool = False
 
 
 @dataclass
 class Row:
     cells: List[Cell]
-    is_bold: bool = False
 
 
 @dataclass
@@ -72,6 +72,44 @@ def extract_visible_text(cell) -> str:
 
     return cell_copy.get_text(strip=True)
 
+def test(html: str) -> tuple[list[str], list[Row]]:
+    soup = BeautifulSoup(html, "lxml")
+    table = soup.find("table", class_="financials-table")
+
+    if not table:
+        raise ValueError("Financials table not found on the page")  # or handle gracefully
+
+    thead = table.find("thead")
+    header = []
+
+    for tr in thead.find_all("tr"):
+        cells = [
+            Cell(extract_visible_text(c), is_bold=True)
+            for c in tr.find_all(["th", "td"])  # also catch any <td> in header
+        ]
+        header.append(Row(cells=cells))
+
+    rows: List[Row] = []
+
+    for tr in table.find("tbody").find_all("tr"):
+        cells = tr.find_all(["th", "td"])
+        row_cells = []
+        is_bold = False
+
+        for i, cell in enumerate(cells):
+            text = extract_visible_text(cell)
+            classes = cell.get("class", [])
+
+            is_red = "text-red" in str(classes)
+            is_green = "text-green" in str(classes)
+            bold = "bolded" in str(classes)
+
+            if i == 0 and bold:
+                is_bold = True
+
+            row_cells.append(Cell(text, is_red, is_green, is_bold))
+        rows.append(Row(row_cells))
+    return header, rows
 
 def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
     soup = BeautifulSoup(html, "lxml")
@@ -95,69 +133,19 @@ def extract_financial_table(html: str) -> tuple[list[Any], list[Row]]:
     header = [extract_visible_text(c) for c in header_cells]
 
     structured_rows: List[Row] = []
+    res = []
 
-    # --- EXTRA HEADER ROWS (e.g. Fiscal Quarter) ---
-    for tr in thead_rows[:-1]:
-        cells = tr.find_all(["th", "td"])
-        row_cells = []
+    # test_res = test(html)
+    return test(html)
 
-        for i, cell in enumerate(cells):
-            text = extract_visible_text(cell)
-            # If it's the first column and empty, or we want to ensure the label
-            if i == 0 and (not text or text == ""):
-                text = "Fiscal Quarter"
-            row_cells.append(Cell(value=text))
-        # pad to match header length
-        while len(row_cells) < len(header):
-            row_cells.append(Cell(value=""))
-
-        row_cells = row_cells[:len(header)]
-
-        structured_rows.append(Row(cells=row_cells))
-    # --- BODY ROWS ---
-    # for tr in tbody.find_all("tr"):
-    #     cells = tr.find_all(["th", "td"])
-    #     if not cells:
-    #         continue
-    #
-    #     row_cells: List[Cell] = []
-    #     is_bold = False  # for the whole row (mainly first column)
-    #
-    #     for i, cell in enumerate(cells):
-    #         text = extract_visible_text(cell)
-    #
-    #         # Style detection
-    #         classes = cell.get("class", []) or []
-    #         span = cell.find("span")
-    #         if span:
-    #             classes += span.get("class", []) or []
-    #
-    #         is_red = "text-red-default" in classes
-    #         is_green = "text-green-default" in classes
-    #
-    #         # Bold detection
-    #         cell_is_bold = False
-    #         if any(c in classes for c in ["font-semibold", "font-bold", "bolded", "extraboldborder"]):
-    #             cell_is_bold = True
-    #
-    #         # Whole row is bold if first column is bold
-    #         if i == 0 and cell_is_bold:
-    #             is_bold = True
-    #
-    #         row_cells.append(Cell(
-    #             value=text,
-    #             is_red=is_red,
-    #             is_green=is_green
-    #         ))
-    #
-    #     structured_rows.append(Row(cells=row_cells, is_bold=is_bold))
-
-    return header, structured_rows
+    # return header, structured_rows
 
 
-def structured_to_dataframe(header, rows: List[Row]) -> pd.DataFrame:
+def structured_to_dataframe(header: List[Row[Cell]], rows: List[Row]) -> pd.DataFrame:
     data = [[cell.value for cell in row.cells] for row in rows]
-    df = pd.DataFrame(data, columns=header)
+    # df = pd.DataFrame(data, columns=header)
+    df = pd.DataFrame(data)
+
 
     # Drop empty columns
     df = df.replace("", pd.NA).dropna(axis=1, how="all")
@@ -194,11 +182,11 @@ def scrape_statement_from_url(url: str):
     html = fetch_html(url)
 
     header, structured_rows = extract_financial_table(html)
-    df = structured_to_dataframe(header, structured_rows)
+    df = structured_to_dataframe(header[0], structured_rows)
 
     company_name = fetch_company_name(html)
 
-    return df, structured_rows, company_name
+    return df, structured_rows, company_name, header
 
 
 def build_stockanalysis_url(
@@ -250,7 +238,7 @@ def scrape_symbol_to_excel(
             url = build_stockanalysis_url(symbol, key, period=period)
             print(f"Scraping {key} from: {url}")
 
-            df_raw, structured_rows, company_name = scrape_statement_from_url(url)
+            df_raw, structured_rows, company_name, header = scrape_statement_from_url(url)
 
             # if key == "income":
             #     df_clean = clean_income_df(df_raw)
