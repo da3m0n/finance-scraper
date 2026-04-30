@@ -30,7 +30,7 @@ def main() -> None:
         nargs="+",
         choices=["income", "balance-sheet", "cash-flow", "ratios"],
         # default=["income", "balance-sheet", "cash-flow", "ratios"],
-        default=["income"],
+        default=["income", "ratios"],
         help="Which statements to scrape (default: income, balance-sheet)"
     )
 
