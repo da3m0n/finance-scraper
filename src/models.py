@@ -3,14 +3,14 @@ from dataclasses import dataclass
 
 @dataclass
 class Cell:
-    def __init__(self, value, fmt="default"):
+    def __init__(self, value, fmt=None):
         self.value = value
-        self.fmt = fmt
+        self.fmt = fmt or {}
 
-    value: str
-    is_red: bool = False
-    is_green: bool = False
-    is_bold: bool = False
+    # value: str
+    # is_red: bool = False
+    # is_green: bool = False
+    # is_bold: bool = False
 
 
 @dataclass

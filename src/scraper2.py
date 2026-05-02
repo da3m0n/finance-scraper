@@ -5,17 +5,17 @@ import yfinance as yf
 from pathlib import Path
 from typing import Dict, Iterable, List, Any
 from models import Cell, Row, StatementConfig
+# from utils import create_formats
 
-
+import argparse
 import requests
 import pandas as pd
 import xlsxwriter
+import utils
+
 from bs4 import BeautifulSoup
 from numpy.ma.extras import count_masked
 from pandas.core.interchange.dataframe_protocol import DataFrame
-
-from export_to_excel5 import export_to_excel5
-
 
 STATEMENTS: dict[str, StatementConfig] = {
     # /financials/?p=quarterly
@@ -38,6 +38,7 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0 Safari/537.36"
 )
+
 
 def extract_visible_text(cell) -> str:
     desktop_span = cell.find("span", class_="hidden sm:inline")
@@ -69,7 +70,7 @@ def extract_financial_table(html: str) -> tuple[list[str], list[Row]]:
     # bold_fmt = .add_format({"bottom": 6})
     for tr in thead.find_all("tr"):
         cells = [
-            Cell(extract_visible_text(c), is_bold=True)
+            Cell(extract_visible_text(c), {"bold": True})
             for c in tr.find_all(["th", "td"])  # also catch any <td> in header
         ]
         header.append(Row(cells=cells))
@@ -85,14 +86,18 @@ def extract_financial_table(html: str) -> tuple[list[str], list[Row]]:
             text = extract_visible_text(cell)
             classes = cell.get("class", [])
 
-            is_red = "text-red" in str(classes)
-            is_green = "text-green" in str(classes)
-            bold = "bolded" in str(classes)
+            is_red = any("text-red" in cls for cls in classes)
+            is_green = any("text-green" in cls for cls in classes)
+            bold = any("bold" in cls for cls in classes)
+            fmt = {"is_red": is_red, "is_green": is_green, "bold": bold}
+
+            # print("CLASSES:", classes)
+            # print("FLAGS:", is_red, is_green, bold)
 
             if i == 0 and bold:
                 is_bold = True
 
-            row_cells.append(Cell(text, is_red, is_green, is_bold))
+            row_cells.append(Cell(text, fmt))
         rows.append(Row(row_cells))
     return header, rows
 
@@ -149,7 +154,6 @@ def scrape_statement(symbol: str, key: str, period: str = "quarterly"):
     # html = fetch_html(url)
     # header, rows = extract_financial_table(html)
 
-    print("in scrape_statement")
     df, rows, header = scrape_statement_info_from_url(url)
 
     # df = pd.DataFrame([[c.value for c in r.cells] for r in rows])
@@ -164,7 +168,6 @@ def scrape_statement_lite(symbol: str, key: str, period: str = "quarterly"):
     # html = fetch_html(url)
     # header, rows = extract_financial_table(html)
 
-    print("in scrape_statement_lite")
     df, rows, header = scrape_statement_info_from_url(url)
 
     # df = pd.DataFrame([[c.value for c in r.cells] for r in rows])
@@ -182,74 +185,6 @@ def build_stockanalysis_url(
     base = f"https://stockanalysis.com/stocks/{symbol}/financials{cfg.slug}/"
     return f"{base}?p={period}"
 
-
-def scrape_symbol_to_excel2(
-        symbol: str,
-        statements: Iterable[str] = ("income", "balance-sheet", "cash-flow"),
-        period: str = "quarterly",
-        output_path=None) -> Path:
-
-    symbol = symbol.lower()
-
-    default_path = f"output/{symbol}/{symbol}_Financials_{period}.xlsx"
-    output_path = Path(output_path or default_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # df, df2, rows, company_name, header = scrape_statement(symbol, "income", period)
-    # company_name = fetch_company_name()
-
-    dat = yf.Ticker(symbol)
-    print(f"Dat info: {dat.info['shortName']}")
-    company_name = dat.info['shortName']
-
-    # from edgar import Company
-    # company = Company("MSFT")
-    # financials = company.get_financials()
-    # income_statement = financials.income_statement()
-
-
-    with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
-        wb = writer.book
-        for key in statements:
-            print(f"getting {key}")
-
-            cfg = STATEMENTS[key]
-            url = build_stockanalysis_url(symbol, key, period=period)
-            # print(f"Scraping {key} from: {url} inside scrape_symbol_to_excel")
-            # df_raw, structured_rows, company_name, header = scrape_statement_info_from_url(url)
-            # df, df2, rows, company_name, header = scrape_statement(symbol, key, period)
-
-            rows, header, df = scrape_statement_lite(symbol, key, period)
-            worksheet = wb.add_worksheet(cfg.sheet_name)
-            writer.sheets[cfg.sheet_name] = worksheet
-
-            # Title
-            period_label = period.capitalize()
-            title_text = f"{company_name} ({symbol}) - {period_label} {cfg.sheet_name}"
-            title_fmt = wb.add_format({"bold": True, "font_size": 13, "align": "left", "valign": "vcenter"})
-            worksheet.merge_range(0, 0, 0, len(df.columns), title_text, title_fmt)
-            worksheet.write(0, 0, title_text, title_fmt)
-            worksheet.set_row(0, 22)
-            worksheet.freeze_panes(2, 1)
-
-            # export_to_excel5 gives me the output I want
-            temp = export_to_excel5(output_path, STATEMENTS[key].sheet_name, header, rows)
-            temp.to_excel(writer, index=False, header=False)
-
-            for row in enumerate(df.columns):
-                print(f"row: {row}")
-
-            # df_raw, structured_rows, company_name, header = scrape_statement_from_url(url)
-
-            # print(df)
-            # df.to_excel("multiindex_output2.xlsx")
-            # write_sheet(wb, STATEMENTS[key].sheet_name, df, rows, company_name, symbol, header)
-            # to_excel_multiheader(df, output_path, STATEMENTS[key].sheet_name)
-            # save_to_excel_clean(df, output_path, sheet_name=key)
-            # export_to_excel("bob.xlsx", "Income", header, rows, output_path)
-
-    return output_path
-
 def extract_row(row):
     return [cell.value for cell in row.cells]
 
@@ -266,7 +201,7 @@ def scrape_symbol_to_excel(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     dat = yf.Ticker(symbol)
-    print(f"Dat info: {dat.info['shortName']}")
+    # print(f"Dat info: {dat.info['shortName']}")
     company_name = dat.info['shortName']
 
     with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
@@ -284,6 +219,7 @@ def scrape_symbol_to_excel(
             )
 
             df = pd.DataFrame([[cell.value for cell in row.cells] for row in rows])
+
             df.to_excel(
                 writer,
                 sheet_name=key,
@@ -307,31 +243,35 @@ def export_statement(
     ws = wb.add_worksheet(sheet_name)
     writer.sheets[sheet_name] = ws
 
-    title_fmt = wb.add_format({
-        "bold": True,
-        "font_size": 18,
-        "align": "left",
-    })
-
-    header_fmt = wb.add_format({
-        "bold": True,
-        "align": "center",
-        "valign": "vcenter",
-        "border": 1,
-        "bg_color": "#D9E1F2",
-
-    })
+    formats = utils.create_formats(wb)
+    get_format = utils.create_format_cache(wb)
 
     num_cols = len(header[0].cells)
     title_text = f"{company} - {statement} - {period}"
 
-    ws.merge_range(0, 0, 0, num_cols - 1, title_text, title_fmt)
+    ws.merge_range(0, 0, 0, num_cols - 1, title_text, formats["title"])
 
     start_row = 2
 
+    # fmt = get_format({"is_red": True})
+    # ws.write(3,0, "FORCED RED", fmt)
+
     for r, header_row in enumerate(header):
         for c, cell in enumerate(header_row.cells):
-            ws.write(start_row  + r, c, cell.value, header_fmt)
+
+            fmt_dict = {
+                "is_red": getattr(cell, "is_red", False),
+                "is_green": getattr(cell, "is_green", False),
+                "bold": getattr(cell, "bold", False),
+            }
+            # print(f"fmt_dict: {fmt_dict}")
+
+            if any(fmt_dict.values()):
+                fmt = get_format(fmt_dict)
+            else:
+                fmt = None
+            # print("CELL:", cell.value, cell.fmt)
+            ws.write(start_row  + r, c, cell.value, fmt)
 
 
     ws.freeze_panes(start_row + len(header), 1)
@@ -377,3 +317,53 @@ def auto_size_columns(worksheet: Worksheet, header: List[Row], rows: List[Row]):
             max_len = max(len(val), max_len)
 
         worksheet.set_column(col, col, max_len + 2)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Scrape StockAnalysis financials into an Excel workbook."
+    )
+
+    parser.add_argument(
+        "symbol",
+        help="Stock ticker symbol, e.g. MA, AAPL, MSFT",
+    )
+
+    parser.add_argument(
+        "-p",
+        "--period",
+        # choices=["annual", "quarterly", "ttm"],
+        default="quarterly",
+        help="Financial period type on StockAnalysis (default: quarterly)"
+    )
+
+    parser.add_argument(
+        "-s",
+        "--statements",
+        nargs="+",
+        choices=["income", "balance-sheet", "cash-flow", "ratios"],
+        # default=["income", "balance-sheet", "cash-flow", "ratios"],
+        default=["income", "ratios"],
+        help="Which statements to scrape (default: income, balance-sheet)"
+    )
+
+    parser.add_argument(
+        "-o",
+        "--output-path",
+        # default="output",
+        help="Output Excel filename (default: <SYMBOL>_financials_<period>.xlsx)"
+    )
+
+    args = parser.parse_args()
+
+    scrape_symbol_to_excel(
+        symbol=args.symbol,
+        statements=args.statements,
+        period=args.period,
+        output_path=args.output_path
+    )
+
+    print("STATEMENTS keys:", list(STATEMENTS.keys()))
+
+if __name__ == "__main__":
+    main()
